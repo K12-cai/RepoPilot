@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+.data
+eval_data
+.venv
+__pycache__
+**/__pycache__
+.pytest_cache
+node_modules
+.next
+.next-dev
+*.log
+*.tsbuildinfo
