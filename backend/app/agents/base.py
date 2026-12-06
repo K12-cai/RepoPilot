@@ -16,6 +16,14 @@ class BaseAgent(ABC):
         runtime = context.get("skill_runtime")
         return {**output, "_skill_runtime": {**runtime, "validation": "analysis_executed"}} if runtime else output
 
+    def with_rule_fallback(self, output: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+        return self.with_skill_runtime({
+            **output,
+            "analysis_source": "rule_fallback",
+            "degraded": True,
+            "analysis_notice": "本次仅完成规则检查，以下结果为规则提示，深入分析尚未完成。",
+        }, context)
+
     @abstractmethod
     async def run(self, input_data: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError

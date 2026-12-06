@@ -45,6 +45,7 @@ class ChatResponse(BaseModel):
     progressive_compaction: dict = {}
     model_usage: list[dict] = []
     context_diagnostics: dict = {}
+    resumable: bool = False
 
 
 class ChatHistoryMessage(BaseModel):
@@ -60,6 +61,8 @@ class ChatHistoryMessage(BaseModel):
     model_usage: list[dict] = []
     context_diagnostics: dict = {}
     created_at: str | None = None
+    run_id: UUID | str | None = None
+    resumable: bool = False
 
 
 class PromptRecommendationRequest(BaseModel):

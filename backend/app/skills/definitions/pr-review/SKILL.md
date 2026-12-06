@@ -1,7 +1,7 @@
 ---
 name: pr-review
 title: PR 审查
-version: 0.2.0
+version: 0.2.1
 description: 审查已同步的 Pull Request，输出摘要、关键变更、P1/P2/P3 分级发现、阻塞项、测试缺口和需要关注的文件。
 category: github-analysis
 entrypoint: pr_review_agent.analyze_pr
@@ -40,6 +40,8 @@ not_for: 单纯查询已有文件列表或状态，不需要加载完整协调�
 # PR 审查
 
 ## 协调说明
+
+沿用本轮已取得的PR真实ID、详情和证据。加载本Skill不需要重新收集同一份材料；编号和ID指向同一PR时也不要重复查询。详情不足时按原文引用补读，确需刷新当前数据库状态时才传refresh=true。
 
 1. 先确认用户是在查PR字段、审查代码风险，还是判断能否合并。
 2. 明确编号可直接用repo.get_pull_request；目标模糊时先list找候选，不用最新PR替代。

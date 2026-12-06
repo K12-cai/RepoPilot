@@ -1,7 +1,7 @@
 ---
 name: ci-debug
 title: CI 排障
-version: 0.2.0
+version: 0.2.1
 description: 根据 job 元数据和日志诊断失败的 GitHub Actions workflow run，并提出可能原因与排查步骤。
 category: github-analysis
 entrypoint: ci_debug_agent.analyze_workflow_run
@@ -36,6 +36,8 @@ not_for: 只查询CI是否成功或运行中
 # CI 排障
 
 ## 协调说明
+
+沿用本轮已取得的CI运行真实ID、详情和证据。加载本Skill后直接继续排查，不必重新查询同一运行；日志被截断时按原文引用补读，确需刷新当前数据库状态时才传refresh=true。
 
 1. 先分清“当前CI状态”与“失败原因诊断”。状态查询优先repo.list_workflow_runs／repo.get_workflow_run。
 2. 用户问某PR的CI时，先确定PR，读取当前提交对应运行；不能拿其他提交或仓库最新失败记录替代。

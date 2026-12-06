@@ -3,6 +3,7 @@
 import json
 import re
 import uuid
+from copy import deepcopy
 from datetime import datetime, timezone
 
 from sqlalchemy import or_
@@ -94,6 +95,7 @@ class RepositoryTools:
         self.db, self.repo, self.conversation = db, repo, conversation
         self.targets = {}
         self.reviews = {}
+        self.detail_cache = {}
 
     def resolve(self, kind, args, message="", *, optional=False):
         cls, number_key = {"pr": (PullRequest, "number"), "issue": (Issue, "number"), "run": (WorkflowRun, "github_run_id")}[kind]
@@ -201,8 +203,22 @@ class RepositoryTools:
         for kind, suffix in (("pr", "pull_request"), ("issue", "issue"), ("run", "workflow_run")):
             async def detail(args, context, kind=kind, suffix=suffix):
                 row = self.resolve(kind, args, context.get("_request_message") or args.get("message", ""))
-                data = {"pr": pr_payload, "issue": issue_payload, "run": run_payload}[kind](row)
-                return self.reply(f"repo.get_{suffix}", args, data,
-                                  [self.citation(row, {"pr": "pull_request", "issue": "issue", "run": "workflow_run"}[kind])])
+                # Resolve under the server-selected repo before consulting the cache.
+                key = f"{self.repo.id}:{kind}:{row.id}"
+                reused = key in self.detail_cache and not args.get("refresh", False)
+                if reused:
+                    data = deepcopy(self.detail_cache[key])
+                else:
+                    if args.get("refresh"):
+                        self.db.refresh(row)
+                        if kind == "pr":
+                            self.db.expire(row, ["files", "review_comments"])
+                    data = {"pr": pr_payload, "issue": issue_payload, "run": run_payload}[kind](row)
+                    self.detail_cache[key] = deepcopy(data)
+                reply = self.reply(f"repo.get_{suffix}", args, data,
+                                   [self.citation(row, {"pr": "pull_request", "issue": "issue", "run": "workflow_run"}[kind])])
+                reply.update(reused=reused, canonical_target={"repo_id": str(self.repo.id), "type": kind, "id": str(row.id)})
+                reply["tool_calls"][0]["reused"] = reused
+                return reply
             result[f"repo.get_{suffix}"] = detail
         return result

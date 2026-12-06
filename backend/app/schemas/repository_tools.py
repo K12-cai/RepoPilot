@@ -36,6 +36,18 @@ class RunArgs(BaseModel):
     evidence_refs: list[str] = Field(default_factory=list)
 
 
+class PRDetailArgs(PRArgs):
+    refresh: bool = Field(default=False, description="本轮已取得详情时默认复用；确需重新读取当前数据库状态时设为true")
+
+
+class IssueDetailArgs(IssueArgs):
+    refresh: bool = Field(default=False, description="确需刷新本轮已取得的详情时设为true")
+
+
+class RunDetailArgs(RunArgs):
+    refresh: bool = Field(default=False, description="确需刷新本轮已取得的详情时设为true")
+
+
 class RunListArgs(QueryArgs):
     pr_id: str | None = None
     pr_number: int | None = Field(default=None, ge=1)
@@ -97,7 +109,7 @@ TOOL_SCHEMAS = {
     "repopilot_read_document": ReadDocumentArgs,
     "repopilot_read_conversation_memory": ReadConversationMemoryArgs,
     "repo.list_pull_requests": QueryArgs, "repo.list_issues": QueryArgs, "repo.list_workflow_runs": RunListArgs,
-    "repo.get_pull_request": PRArgs, "repo.get_issue": IssueArgs, "repo.get_workflow_run": RunArgs,
+    "repo.get_pull_request": PRDetailArgs, "repo.get_issue": IssueDetailArgs, "repo.get_workflow_run": RunDetailArgs,
     "pr_review_agent.analyze_pr": PRArgs, "issue_agent.analyze_issue": IssueArgs,
     "ci_debug_agent.analyze_workflow_run": RunArgs, "workflow.run_engineering_review": WorkflowArgs,
     "safety_agent.classify_action_risk": DraftArgs,

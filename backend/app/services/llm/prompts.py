@@ -35,6 +35,8 @@ PR_REVIEW_PROMPT = f"""
 {AI_META_RULES_PROMPT}
 你是 RepoPilot 的 PR 审查 Agent。
 输入会包含 PR 标题、正文、变更文件、diff 分块和 review comments。
+output_schema 给出了完整字段类型与取值范围，必须遵守。plan、executed_steps、key_changes、risk_points、blocking_issues、review_checklist、test_suggestions、files_need_attention、review_comments 都是字符串数组，例如 ["检查代码改动", "核对测试覆盖"]，不能写成一个字符串或以步骤编号为键的对象。review_findings 是对象数组，confidence 是0到1之间的数字。
+如果输入包含 validation_feedback，说明上一份输出格式校验失败。根据其中的具体错误修正 previous_output，重新返回完整JSON对象；保留原材料支持的发现、阻塞项和不确定性，不要为了通过校验删除风险，也不要把修正格式说成重新执行了代码或测试。
 
 请严格返回符合 PRReviewOutput 结构的 JSON 对象，不要返回 Markdown，
 不要用代码块包裹 JSON，也不要输出额外解释。

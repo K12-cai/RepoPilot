@@ -427,6 +427,8 @@ async def select_repo(repo_id: UUID, db: Session = Depends(get_db)) -> dict:
 @router.delete("/{repo_id}")
 async def delete_repo(repo_id: UUID, db: Session = Depends(get_db)) -> dict:
     repo = require_repo(db, repo_id, "settings:manage")
+    from app.services.chat_checkpoints import delete_chat_checkpoints
+    delete_chat_checkpoints(db, repo_id=repo.id)
 
     issue_ids = [item.id for item in db.query(Issue.id).filter(Issue.repo_id == repo.id).all()]
     pr_ids = [item.id for item in db.query(PullRequest.id).filter(PullRequest.repo_id == repo.id).all()]

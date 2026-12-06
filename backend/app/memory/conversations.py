@@ -75,6 +75,8 @@ def create_conversation(db: Session, repo_id: uuid.UUID, title: str | None = Non
 
 def delete_conversation(db: Session, repo_id: uuid.UUID, conversation_id: uuid.UUID) -> Conversation:
     conversation = require_owned_conversation(db, repo_id, conversation_id)
+    from app.services.chat_checkpoints import delete_chat_checkpoints
+    delete_chat_checkpoints(db, conversation_id=conversation.id)
 
     session_ids = [
         item.id

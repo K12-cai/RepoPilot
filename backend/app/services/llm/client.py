@@ -1,5 +1,6 @@
 import json
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -7,6 +8,13 @@ import httpx
 from app.core.config import settings
 from app.memory.context_compression import prompt_cache_model_kwargs
 from app.services.llm.usage_capture import start_call
+
+
+@dataclass
+class JSONCallResult:
+    output: dict[str, Any] | None = None
+    error: dict[str, Any] | None = None
+    raw_content: str | None = field(default=None, repr=False)
 
 
 class LLMClient:
@@ -21,8 +29,12 @@ class LLMClient:
         return {**options, **extra_body}
 
     async def chat_json(self, system_prompt: str, user_payload: dict[str, Any]) -> dict[str, Any]:
+        result = await self.chat_json_result(system_prompt, user_payload)
+        return result.output or {}
+
+    async def chat_json_result(self, system_prompt: str, user_payload: dict[str, Any]) -> JSONCallResult:
         if not self.api_key:
-            return {}
+            return JSONCallResult(error={"kind": "missing_api_key"})
 
         payload: dict[str, Any] = {
             "model": self.model,
@@ -42,19 +54,46 @@ class LLMClient:
                     json=payload,
                 )
                 response.raise_for_status()
-                response_data = response.json()
+                try:
+                    response_data = response.json()
+                except ValueError:
+                    return self._json_failure(usage_record, "invalid_provider_json")
+                if not isinstance(response_data, dict):
+                    return self._json_failure(usage_record, "invalid_response_shape")
                 if usage_record is not None:
                     raw_usage = response_data.get("usage")
                     usage = raw_usage if isinstance(raw_usage, dict) else {}
                     usage_record.update(status="completed", source="provider" if usage else "unavailable",
                                         input_tokens=usage.get("prompt_tokens"), output_tokens=usage.get("completion_tokens"),
                                         total_tokens=usage.get("total_tokens"))
-                content = response_data["choices"][0]["message"]["content"]
-                return json.loads(content)
-            except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
-                if usage_record is not None:
-                    usage_record["status"] = "error"
-                return {}
+                choices = response_data.get("choices")
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    return self._json_failure(usage_record, "missing_choices")
+                message = choices[0].get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                if not isinstance(content, str) or not content.strip():
+                    return self._json_failure(usage_record, "empty_content")
+                try:
+                    output = json.loads(content)
+                except ValueError:
+                    return self._json_failure(usage_record, "invalid_json", raw_content=content,
+                                              finish_reason=choices[0].get("finish_reason"))
+                if not isinstance(output, dict):
+                    return self._json_failure(usage_record, "non_object_json", raw_content=content)
+                return JSONCallResult(output=output, raw_content=content)
+            except httpx.HTTPStatusError as exc:
+                # Never retain provider bodies, URLs or headers: they may echo credentials.
+                return self._json_failure(usage_record, "http_error", status_code=exc.response.status_code)
+            except httpx.TimeoutException:
+                return self._json_failure(usage_record, "request_timeout")
+            except httpx.HTTPError as exc:
+                return self._json_failure(usage_record, "request_error", exception_type=type(exc).__name__)
+
+    @staticmethod
+    def _json_failure(usage_record, kind, *, raw_content=None, **details):
+        if usage_record is not None:
+            usage_record.update(status="error", error_kind=kind)
+        return JSONCallResult(error={"kind": kind, **details}, raw_content=raw_content)
 
     async def chat_text(self, system_prompt: str, user_message: str) -> str:
         if not self.api_key:

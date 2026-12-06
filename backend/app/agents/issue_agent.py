@@ -26,7 +26,7 @@ class IssueAgent(BaseAgent):
                 return self.with_skill_runtime(IssueAnalysisOutput.model_validate(normalized).model_dump(), context)
             except Exception:
                 pass
-        return self.with_skill_runtime(fallback, context)
+        return self.with_rule_fallback(fallback, context)
 
     def _fallback_analysis(self, input_data: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         text = f"{input_data.get('title', '')} {input_data.get('body', '')}".lower()

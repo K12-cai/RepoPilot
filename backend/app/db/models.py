@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, Float, ForeignKey, Integer, String, UniqueConstraint, Uuid, false
+from sqlalchemy import JSON, BigInteger, Float, ForeignKey, Index, Integer, String, UniqueConstraint, Uuid, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.session import Base
@@ -123,6 +123,7 @@ class Conversation(Base):
 
 class Issue(Base):
     __tablename__ = "issues"
+    __table_args__ = (Index("ix_issues_repo_number", "repo_id", "number"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     repo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repositories.id"), index=True)
@@ -143,6 +144,7 @@ class Issue(Base):
 
 class PullRequest(Base):
     __tablename__ = "pull_requests"
+    __table_args__ = (Index("ix_pull_requests_repo_number", "repo_id", "number"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     repo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repositories.id"), index=True)
@@ -197,6 +199,7 @@ class PRReviewComment(Base):
 
 class WorkflowRun(Base):
     __tablename__ = "workflow_runs"
+    __table_args__ = (Index("ix_workflow_runs_repo_created_at", "repo_id", "created_at"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     repo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repositories.id"), index=True)
@@ -344,6 +347,7 @@ class CodeRelation(Base):
 
 class ChatMessage(Base):
     __tablename__ = "chat_messages"
+    __table_args__ = (Index("ix_chat_messages_repo_conversation_created_at", "repo_id", "conversation_id", "created_at"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     repo_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("repositories.id"), nullable=True, index=True)
@@ -371,6 +375,7 @@ class ToolOutput(Base):
 
 class ChatSession(Base):
     __tablename__ = "chat_sessions"
+    __table_args__ = (Index("ix_chat_sessions_repo_conversation_created_at", "repo_id", "conversation_id", "created_at"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     repo_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("repositories.id"), nullable=True, index=True)
@@ -497,6 +502,34 @@ class AgentRun(Base):
     final_answer: Mapped[str] = mapped_column(LongText)
     status: Mapped[str] = mapped_column(String(80), default="success")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=current_timestamp())
+
+
+class ChatExecution(Base):
+    __tablename__ = "chat_executions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    repo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"), index=True)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
+    user_message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("chat_messages.id", ondelete="CASCADE"))
+    assistant_message_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(40), default="running")
+    context_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    result_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[str | None] = mapped_column(LongText, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=current_timestamp())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=current_timestamp(), onupdate=current_timestamp())
+
+
+class ChatToolResult(Base):
+    __tablename__ = "chat_tool_results"
+
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("chat_executions.id", ondelete="CASCADE"), primary_key=True)
+    tool_use_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    tool_name: Mapped[str] = mapped_column(String(120))
+    arguments_hash: Mapped[str] = mapped_column(String(64))
+    result_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    context_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
 
 class ChatFeedback(Base):

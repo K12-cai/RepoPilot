@@ -1,7 +1,7 @@
 ---
 name: issue-triage
 title: Issue 分诊
-version: 0.2.0
+version: 0.2.1
 description: 将已同步的 GitHub Issue 分析为分类、优先级、复杂度、负责人建议和行动项。
 category: github-analysis
 entrypoint: issue_agent.analyze_issue
@@ -37,6 +37,8 @@ not_for: 单纯读取状态或已有负责人
 # Issue 分诊
 
 ## 协调说明
+
+沿用本轮已取得的Issue真实ID、详情和证据。加载本Skill后直接继续分析，不必重新查询同一Issue；详情被截断时按原文引用补读，确需刷新当前数据库状态时才传refresh=true。
 
 1. 区分查询现有字段和专业分诊。“分给谁、状态是什么”可用repo.get_issue直接回答。
 2. 用户指定编号就核对对应Issue，模糊目标先list找候选，不能默认取最新记录。

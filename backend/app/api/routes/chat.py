@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any
+from contextlib import aclosing
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -43,6 +44,8 @@ from app.tooling.tool_outputs import READ_TOOL_OUTPUT, ToolOutputStore
 from app.tooling.repository_tools import (
     RepositoryTools, TargetResolutionError, ci_matches_pr, issue_payload, pr_payload, run_payload, merge_request,
 )
+from app.db.models import ChatExecution
+from app.services.chat_checkpoints import ChatToolResultStore, chat_execution_lock, open_checkpointer, snapshot_context
 
 router = APIRouter()
 
@@ -187,6 +190,8 @@ async def chat_history(
             "model_usage": (item.meta or {}).get("model_usage", []),
             "context_diagnostics": (item.meta or {}).get("context_diagnostics", {}),
             "created_at": item.created_at.isoformat() if item.created_at else None,
+            "run_id": (item.meta or {}).get("run_id"),
+            "resumable": bool((item.meta or {}).get("resumable")),
         }
         for item in rows
     ]
@@ -211,6 +216,7 @@ def _client_context(value: dict[str, Any] | None, db: Session | None = None, rep
         "project_memory",
         "registered_skills",
         "skill_description_by_tool",
+        "repository_runtime",
     }
     result = {key: item for key, item in (value or {}).items() if key not in server_owned and not key.startswith("_")}
     if db is not None and repo is not None:
@@ -894,8 +900,8 @@ def _persist_engineering_workflow(
     return workflow.id
 
 
-def _build_conversation_tools(repo: Repository | None, conversation: Conversation | None, db: Session, *, workflow_rag_runner=None, semantic_searcher=None) -> dict[str, Any]:
-    repository = RepositoryTools(db, repo, conversation) if repo else None
+def _build_conversation_tools(repo: Repository | None, conversation: Conversation | None, db: Session, *, workflow_rag_runner=None, semantic_searcher=None, repository_tools=None) -> dict[str, Any]:
+    repository = repository_tools or (RepositoryTools(db, repo, conversation) if repo else None)
 
     def request_message(args, context):
         return str(context.get("_request_message") or args.get("message") or "")
@@ -1649,134 +1655,205 @@ async def _prepare_chat_runtime(payload: ChatRequest, db: Session):
         "progressive_compaction": compaction_stats,
         "_tool_output_store": ToolOutputStore(db.get_bind()),
     }
-    context["tools"] = _build_conversation_tools(repo, conversation, db)
+    _attach_chat_tools(context, repo, conversation, db)
     return repo, conversation, message_store, user_message, context
 
 
-async def _conversation_response(payload: ChatRequest, db: Session) -> dict[str, Any]:
-    repo, conversation, message_store, user_message, context = await _prepare_chat_runtime(payload, db)
-    compression_stats = context["compression_stats"]
-    compaction_stats = context["progressive_compaction"]
-    result = await ChatAgent().run({"message": payload.message}, context)
-    run_id = uuid.uuid4()
-    result["run_id"] = str(run_id)
-    result["compression_stats"] = compression_stats
-    result["progressive_compaction"] = compaction_stats
-    assistant_message: ChatMessage | None = None
-    assistant_message = message_store.append(
-        repo_id=repo.id,
-        conversation_id=conversation.id,
-        role="assistant",
-        content=result["answer"],
-        route=result["route"],
-        tool_calls=result["tool_calls"],
-        meta={
-            "run_id": str(run_id),
-            "agent_events": result.get("agent_events", []),
-            "model_usage": result.get("model_usage", []),
-            "context_diagnostics": result.get("context_diagnostics", {}),
-            "compression_stats": compression_stats,
-            "progressive_compaction": compaction_stats,
-        },
-    )
-    result["message_id"] = str(assistant_message.id)
-    db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route=result["route"], tool_calls=result["tool_calls"], final_answer=result["answer"], status="success"))
-    touch_conversation(db, conversation, user_message=payload.message, increment=2)
+def _attach_chat_tools(context, repo, conversation, db):
+    repository = RepositoryTools(db, repo, conversation)
+
+    def restore(snapshot):
+        repository.targets = dict(snapshot.get("targets") or {})
+        repository.reviews = dict(snapshot.get("reviews") or {})
+        repository.detail_cache = dict(snapshot.get("detail_cache") or {})
+
+    restore(context.get("repository_runtime") or {})
+    context["_snapshot_tool_runtime"] = lambda: {
+        "targets": repository.targets, "reviews": repository.reviews, "detail_cache": repository.detail_cache,
+    }
+    context["_restore_tool_runtime"] = restore
+    context["tools"] = _build_conversation_tools(repo, conversation, db, repository_tools=repository)
+
+
+def _owned_execution(db: Session, run_id: uuid.UUID) -> ChatExecution:
+    execution = db.get(ChatExecution, run_id, populate_existing=True)
+    if execution is None or execution.user_id != actor_id(db):
+        raise HTTPException(404, "未找到运行记录")
+    require_repo(db, execution.repo_id, "agent:run")
+    require_owned_conversation(db, execution.repo_id, execution.conversation_id)
+    return execution
+
+
+def _resume_chat_runtime(execution, db):
+    repo = require_repo(db, execution.repo_id, "agent:run")
+    conversation = require_owned_conversation(db, repo.id, execution.conversation_id)
+    message_store = MessageStore(db)
+    user_message = db.get(ChatMessage, execution.user_message_id)
+    context = {**execution.context_json, **_skill_runtime_context()}
+    evidence = context.get("evidence") or []
+    assembler = ContextAssembler(db, evidence_search=lambda *_args, **_kwargs: evidence)
+
+    async def compact_history(budget):
+        outcome = await ProgressiveContextManager(db).compact_to_budget(
+            repo, conversation, user_message.content, user_message.id, budget,
+        )
+        context.setdefault("progressive_compaction", {}).update(attempted=True, **outcome)
+        if outcome.get("compacted"):
+            db.commit()
+        return assembler.assemble_turn(repo, conversation, user_message.content, user_message.id)
+
+    context["_compact_history"] = compact_history
+    context["_tool_output_store"] = ToolOutputStore(db.get_bind())
+    _attach_chat_tools(context, repo, conversation, db)
+    return repo, conversation, message_store, user_message, context
+
+
+async def _finish_chat_execution(db, execution, runtime, result):
+    repo, conversation, message_store, user_message, context = runtime
+    result = {
+        **result, "run_id": str(execution.id), "message_id": str(execution.assistant_message_id),
+        "compression_stats": context.get("compression_stats") or {},
+        "progressive_compaction": context.get("progressive_compaction") or {}, "resumable": False,
+    }
+    assistant = db.get(ChatMessage, execution.assistant_message_id)
+    assistant.content = result["answer"]
+    assistant.route = result["route"]
+    assistant.tool_calls = result.get("tool_calls") or []
+    assistant.meta = {key: result[key] for key in (
+        "run_id", "resumable", "agent_events", "model_usage", "context_diagnostics",
+        "compression_stats", "progressive_compaction",
+    ) if key in result}
+    db.add(AgentRun(
+        id=execution.id, repo_id=repo.id, conversation_id=conversation.id,
+        user_message=user_message.content, route=result["route"], tool_calls=result["tool_calls"],
+        final_answer=result["answer"], status="success",
+    ))
+    touch_conversation(db, conversation)
     await SessionSealer(db).seal(
-        repo=repo,
-        conversation=conversation,
-        user_message=user_message,
-        assistant_message=assistant_message,
-        route=result["route"],
-        tool_calls=result["tool_calls"],
-        agent_events=result.get("agent_events", []),
-        model_usage=result.get("model_usage", []),
-        context_diagnostics=result.get("context_diagnostics", {}),
+        repo=repo, conversation=conversation, user_message=user_message, assistant_message=assistant,
+        route=result["route"], tool_calls=result["tool_calls"], agent_events=result.get("agent_events", []),
+        model_usage=result.get("model_usage", []), context_diagnostics=result.get("context_diagnostics", {}),
     )
+    execution.result_json = result
+    execution.status = "completed"
+    execution.error = None
     db.commit()
     return result
 
 
-async def _conversation_sse(payload: ChatRequest, db: Session):
-    repo, conversation, message_store, user_message, context = await _prepare_chat_runtime(payload, db)
-    compression_stats = context["compression_stats"]
-    compaction_stats = context["progressive_compaction"]
-    try:
-        async for event in ChatAgent().run_stream({"message": payload.message}, context):
-            if event["event"] == "final":
-                run_id = uuid.uuid4()
-                event["data"]["run_id"] = str(run_id)
-                event["data"]["compression_stats"] = compression_stats
-                event["data"]["progressive_compaction"] = compaction_stats
-                assistant_message = message_store.append(
-                    repo_id=repo.id,
-                    conversation_id=conversation.id,
-                    role="assistant",
-                    content=event["data"]["answer"],
-                    route=event["data"]["route"],
-                    tool_calls=event["data"]["tool_calls"],
-                    meta={
-                        "run_id": str(run_id),
-                        "agent_events": event["data"].get("agent_events", []),
-                        "model_usage": event["data"].get("model_usage", []),
-                        "context_diagnostics": event["data"].get("context_diagnostics", {}),
-                        "compression_stats": compression_stats,
-                        "progressive_compaction": compaction_stats,
-                    },
-                )
-                event["data"]["message_id"] = str(assistant_message.id)
-                db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route=event["data"]["route"], tool_calls=event["data"]["tool_calls"], final_answer=event["data"]["answer"], status="success"))
-                touch_conversation(db, conversation, user_message=payload.message, increment=2)
-                await SessionSealer(db).seal(
-                    repo=repo,
-                    conversation=conversation,
-                    user_message=user_message,
-                    assistant_message=assistant_message,
-                    route=event["data"]["route"],
-                    tool_calls=event["data"]["tool_calls"],
-                    agent_events=event["data"].get("agent_events", []),
-                    model_usage=event["data"].get("model_usage", []),
-                    context_diagnostics=event["data"].get("context_diagnostics", {}),
-                )
-                db.commit()
-            yield encode_sse(event)
-    except Exception as exc:
-        db.rollback()
-        run_id = uuid.uuid4()
-        answer = f"请求失败：{exc}"
-        failed_event = {
-            "event": "final",
-            "data": {
-                "run_id": str(run_id),
-                "route": "error",
-                "tool_calls": [],
-                "answer": answer,
-                "citations": [],
-            },
-        }
-        assistant_message = message_store.append(
-            repo_id=repo.id,
-            conversation_id=conversation.id,
-            role="assistant",
-            content=answer,
-            route="error",
-            tool_calls=[],
-            meta={"run_id": str(run_id), "error": str(exc)},
-        )
-        failed_event["data"]["message_id"] = str(assistant_message.id)
-        db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route="error", tool_calls=[], final_answer=answer, status="error"))
-        touch_conversation(db, conversation, user_message=payload.message, increment=2)
-        await SessionSealer(db).seal(
-            repo=repo,
-            conversation=conversation,
-            user_message=user_message,
-            assistant_message=assistant_message,
-            route="error",
-            tool_calls=[],
-            agent_events=[],
-        )
+async def _chat_execution_events(db, *, payload=None, execution=None, streaming=True):
+    if execution is not None:
+        execution = _owned_execution(db, execution.id)
+        conversation_id = execution.conversation_id
+    else:
+        repo = require_repo(db, payload.repo_id, "agent:run")
+        conversation_id = ensure_conversation(db, repo.id, payload.conversation_id).id
         db.commit()
-        yield encode_sse(failed_event)
+    async with chat_execution_lock(db.get_bind(), conversation_id):
+        resuming = execution is not None
+        if resuming:
+            execution = _owned_execution(db, execution.id)
+            if execution.status == "completed":
+                yield {"event": "final", "data": execution.result_json}
+                return
+            runtime = _resume_chat_runtime(execution, db)
+        else:
+            runtime = await _prepare_chat_runtime(payload.model_copy(update={"conversation_id": conversation_id}), db)
+            repo, conversation, message_store, user_message, context = runtime
+            execution = ChatExecution(
+                user_id=actor_id(db), repo_id=repo.id, conversation_id=conversation.id,
+                user_message_id=user_message.id, context_json=snapshot_context(context),
+            )
+            db.add(execution)
+            db.flush()
+            assistant = message_store.append(
+                repo_id=repo.id, conversation_id=conversation.id, role="assistant",
+                content="本轮执行尚未完成，可继续执行。", route="running", tool_calls=[],
+                meta={"run_id": str(execution.id), "resumable": True},
+            )
+            execution.assistant_message_id = assistant.id
+            touch_conversation(db, conversation, user_message=user_message.content, increment=2)
+            db.commit()
+        context = runtime[-1]
+        execution.status = "running"
+        execution.error = None
+        db.commit()
+        try:
+            yield {"event": "run_started", "data": {
+                "run_id": str(execution.id), "message_id": str(execution.assistant_message_id), "resumed": resuming,
+            }}
+            async with open_checkpointer(db.get_bind()) as checkpointer:
+                context.update({
+                    "_run_id": str(execution.id), "_checkpointer": checkpointer,
+                    "_resume": resuming, "_tool_result_store": ChatToolResultStore(db, execution.id),
+                })
+                async for event in ChatAgent().run_stream({"message": runtime[3].content}, context):
+                    if event["event"] == "final":
+                        event = {"event": "final", "data": await _finish_chat_execution(db, execution, runtime, event["data"])}
+                    yield event
+        except BaseException as exc:
+            db.rollback()
+            # A completed final response can outlive the client's connection.
+            db.refresh(execution)
+            if execution.status == "completed":
+                raise
+            execution.status = "interrupted"
+            execution.error = f"{type(exc).__name__}: {exc}"
+            assistant = db.get(ChatMessage, execution.assistant_message_id)
+            assistant.content = "本轮执行已中断，可以从保存的进度继续执行。"
+            assistant.route = "interrupted"
+            db.commit()
+            if not isinstance(exc, Exception) or not streaming:
+                raise
+            yield {"event": "final", "data": {
+                "run_id": str(execution.id), "message_id": str(execution.assistant_message_id),
+                "route": "interrupted", "tool_calls": [], "answer": assistant.content,
+                "citations": [], "resumable": True,
+            }}
+
+
+async def _conversation_response(payload: ChatRequest, db: Session) -> dict[str, Any]:
+    async with aclosing(_chat_execution_events(db, payload=payload, streaming=False)) as events:
+        async for event in events:
+            if event["event"] == "final":
+                return event["data"]
+    raise RuntimeError("没有生成最终回答")
+
+
+async def _conversation_sse(payload: ChatRequest, db: Session):
+    async for event in _chat_execution_events(db, payload=payload):
+        yield encode_sse(event)
+
+
+@router.get("/runs/{run_id}")
+async def chat_execution_status(run_id: uuid.UUID, db: Session = Depends(get_db)):
+    execution = _owned_execution(db, run_id)
+    return {
+        "run_id": str(execution.id), "repo_id": str(execution.repo_id),
+        "conversation_id": str(execution.conversation_id), "status": execution.status,
+        "resumable": execution.status != "completed", "result": execution.result_json, "error": execution.error,
+    }
+
+
+@router.post("/runs/{run_id}/resume", response_model=ChatResponse)
+async def resume_chat(run_id: uuid.UUID, db: Session = Depends(get_db)):
+    execution = _owned_execution(db, run_id)
+    async with aclosing(_chat_execution_events(db, execution=execution, streaming=False)) as events:
+        async for event in events:
+            if event["event"] == "final":
+                return event["data"]
+    raise RuntimeError("没有生成最终回答")
+
+
+@router.post("/runs/{run_id}/resume/stream")
+async def resume_chat_stream(run_id: uuid.UUID, db: Session = Depends(get_db)):
+    execution = _owned_execution(db, run_id)
+
+    async def events():
+        async for event in _chat_execution_events(db, execution=execution):
+            yield encode_sse(event)
+
+    return StreamingResponse(events(), media_type="text/event-stream")
 
 
 @router.post("/plan")

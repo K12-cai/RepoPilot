@@ -105,6 +105,8 @@ def create_app() -> FastAPI:
         upgrade_memory_documents(engine)
         from app.db.repo_target_migration import upgrade_repository_targets
         upgrade_repository_targets(engine)
+        from app.db.index_migration import upgrade_query_indexes
+        upgrade_query_indexes(engine)
         inspector = inspect(engine)
         if "users" in inspector.get_table_names():
             columns = {column["name"] for column in inspector.get_columns("users")}

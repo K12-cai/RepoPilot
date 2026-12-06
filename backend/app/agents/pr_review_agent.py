@@ -1,5 +1,7 @@
 from typing import Any
 
+from pydantic import ValidationError
+
 from app.schemas.analysis import PRReviewOutput
 from app.agents.base import BaseAgent
 from app.services.llm.client import LLMClient
@@ -20,13 +22,47 @@ class PRReviewAgent(BaseAgent):
         context = self.prepare_context(context)
         diff_chunks = chunk_pr_files(input_data.get("files", []))
         fallback = self._fallback_review(input_data, context, diff_chunks)
-        llm_output = await self.llm.chat_json(PR_REVIEW_PROMPT, {"pull_request": input_data, "diff_chunks": diff_chunks, "context": context})
-        if llm_output:
+        payload = {"pull_request": input_data, "diff_chunks": diff_chunks, "context": context,
+                   "output_schema": PRReviewOutput.model_json_schema()}
+        attempts = []
+        for attempt in (1, 2):
+            response = await self.llm.chat_json_result(PR_REVIEW_PROMPT, payload)
+            output = response.output
+            error = response.error
+            if error is None and not output:
+                error = {"kind": "empty_output"}
             try:
-                return self.with_skill_runtime(PRReviewOutput.model_validate(self._merge_with_fallback(llm_output, fallback)).model_dump(), context)
-            except Exception:
-                pass
-        return self.with_skill_runtime(fallback, context)
+                if error is None:
+                    validated = PRReviewOutput.model_validate(self._merge_with_fallback(output, fallback)).model_dump()
+                    attempts.append({"attempt": attempt, "status": "validated"})
+                    return self.with_skill_runtime({
+                        **validated, "analysis_source": "llm", "degraded": False,
+                        "analysis_diagnostics": {"attempts": attempts, "repair_attempted": attempt == 2,
+                                                 "repaired": attempt == 2},
+                    }, context)
+            except ValidationError as exc:
+                error = {"kind": "schema_validation_failed", "errors": [
+                    {"field": list(item["loc"]), "type": item["type"], "message": item["msg"]}
+                    for item in exc.errors(include_input=False, include_url=False)
+                ]}
+            except (TypeError, ValueError, AttributeError) as exc:
+                error = {"kind": "output_normalization_failed", "exception_type": type(exc).__name__}
+            attempts.append({"attempt": attempt, "status": "failed", "error": error})
+            repairable = error["kind"] in {
+                "schema_validation_failed", "output_normalization_failed", "invalid_json",
+                "non_object_json", "empty_content", "empty_output",
+            }
+            if attempt == 2 or not repairable:
+                break
+            # The second request sees the same evidence, the actual schema and
+            # precise validation feedback. Raw output stays out of diagnostics.
+            previous = output if output is not None else (response.raw_content or "")[:16000]
+            payload = {**payload, "validation_feedback": {"errors": error, "previous_output": previous}}
+        return self.with_rule_fallback({
+            **fallback,
+            "analysis_diagnostics": {"attempts": attempts, "repair_attempted": len(attempts) == 2,
+                                     "repaired": False, "fallback_reason": attempts[-1]["error"]["kind"]},
+        }, context)
 
     def _fallback_review(self, input_data: dict[str, Any], context: dict[str, Any], diff_chunks: list[dict[str, Any]]) -> dict[str, Any]:
         files = input_data.get("files", [])

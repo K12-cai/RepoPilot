@@ -1,6 +1,7 @@
 """Durable tool outputs, separate from the bounded model-facing previews."""
 
 import json
+import hashlib
 import uuid
 from typing import Any
 
@@ -27,10 +28,13 @@ class ToolOutputStore:
         tool_name: str,
         arguments: dict[str, Any],
         observation: dict[str, Any],
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         # Commit only the archive, never the caller's pending business writes.
         output = json.dumps(observation, ensure_ascii=False, default=str)
+        content_hash = hashlib.sha256(json.dumps(observation, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
         row = ToolOutput(
+            id=uuid.uuid5(uuid.NAMESPACE_URL, f"repopilot:{run_id}:{tool_use_id}:{content_hash}") if run_id else uuid.uuid4(),
             repo_id=repo_id,
             conversation_id=conversation_id,
             tool_use_id=tool_use_id,
@@ -39,6 +43,11 @@ class ToolOutputStore:
             output_text=output,
         )
         with Session(self.engine, expire_on_commit=False) as archive_db:
+            existing = archive_db.get(ToolOutput, row.id)
+            if existing is not None:
+                if existing.repo_id != repo_id or existing.conversation_id != conversation_id or existing.tool_name != tool_name:
+                    raise ValueError("工具原文的恢复标识不一致")
+                return {"id": str(existing.id), "tool": READ_TOOL_OUTPUT, "total_chars": len(existing.output_text)}
             archive_db.add(row)
             archive_db.commit()
         return {"id": str(row.id), "tool": READ_TOOL_OUTPUT, "total_chars": len(output)}

@@ -139,6 +139,8 @@ async def _call_memory_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     Base.metadata.create_all(bind=engine)
     from app.db.memory_migration import upgrade_memory_documents
     upgrade_memory_documents(engine)
+    from app.db.index_migration import upgrade_query_indexes
+    upgrade_query_indexes(engine)
     db = SessionLocal()
     try:
         repo = _resolve_repo(db, args)

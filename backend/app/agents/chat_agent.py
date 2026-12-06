@@ -4,7 +4,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Literal, TypedDict
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
@@ -27,9 +27,16 @@ from app.schemas.repository_tools import TOOL_SCHEMAS
 from app.schemas.skills import SkillLoadArgs
 from app.skills.runtime import load_skill_tool
 from app.tooling.repository_tools import merge_request
+from app.services.chat_checkpoints import snapshot_context
 
 
 ConversationTool = Callable[[dict[str, Any], dict[str, Any]], Awaitable[dict[str, Any]]]
+RULE_FALLBACK_GUIDANCE = (
+    "当工具结果的analysis_source为rule_fallback或degraded为true时，回答必须明确本次仅完成规则检查，"
+    "把具体发现表述为规则提示，并说明用户所需的深入分析尚未完成。"
+    "例如：规则检查提示鉴权改动缺少测试覆盖依据，具体逻辑风险仍需进一步审查。"
+    "规则给出的根因、风险和建议均按初步线索处理；仅发生规则兜底时应据此说明局限并收尾。"
+)
 ToolErrorKind = Literal[
     "unknown_tool",
     "timeout",
@@ -70,9 +77,9 @@ class GenericToolArgs(BaseModel):
 class ConversationState(TypedDict, total=False):
     message: str
     context: dict[str, Any]
-    tools: dict[str, StructuredTool]
     tool_name_map: dict[str, str]
     observations: list[dict[str, Any]]
+    tool_messages: list[dict[str, Any]]
     agent_events: list[dict[str, Any]]
     tool_calls: list[dict[str, Any]]
     citations: list[dict[str, Any]]
@@ -153,6 +160,19 @@ class ChatAgent(BaseAgent):
         message = str(input_data.get("message") or "")
         runtime_context = dict(context)
         runtime_context["_request_message"] = message
+        if context.get("_resume"):
+            saved = await context["_checkpointer"].aget_tuple(self._checkpoint_config(context))
+            if saved is not None:
+                state = dict(saved.checkpoint["channel_values"])
+                runtime_context.update(state.get("context") or {})
+                raw_tools = dict(runtime_context["tools"])
+                if isinstance(runtime_context.get("_skill_registry"), SkillRegistry):
+                    raw_tools.setdefault("skills.load", load_skill_tool)
+                runtime_context["tools"] = raw_tools
+                tools = self._build_langchain_tools(raw_tools, runtime_context)
+                async for event in self._run_graph_response(state, runtime_context, tools, resume=True):
+                    yield event
+                return
         try:
             active_skills = self._activate_skills(message, runtime_context)
         except SkillRegistryError as exc:
@@ -386,9 +406,19 @@ class ChatAgent(BaseAgent):
             )
             return
 
-        graph = self._build_agent_graph(self._tool_model(tools))
-        async for event in self._stream_agent_graph(graph, state):
+        async for event in self._run_graph_response(state, runtime_context, tools):
             yield event
+
+    async def _run_graph_response(self, state, runtime_context, tools, *, resume=False):
+        if not (resume and state.get("final_answer") and state.get("completion_status") != "running"):
+            graph = self._build_agent_graph(
+                self._tool_model(tools), runtime_context=runtime_context, tools=tools,
+                checkpointer=runtime_context.get("_checkpointer"),
+            )
+            config = self._checkpoint_config(runtime_context)
+            async for event in self._stream_agent_graph(graph, state, config=config, resume=resume):
+                yield event
+        state["context"] = runtime_context
 
         answer = str(state.get("final_answer") or "").strip()
         if not answer:
@@ -413,14 +443,38 @@ class ChatAgent(BaseAgent):
             },
         )
 
-    def _build_agent_graph(self, tool_model: Any):
+    def _checkpoint_config(self, context):
+        config = {"recursion_limit": self.max_steps * 8 + 20}
+        if context.get("_run_id"):
+            config["configurable"] = {"thread_id": str(context["_run_id"])}
+        return config
+
+    def _build_agent_graph(self, tool_model: Any, *, runtime_context=None, tools=None, checkpointer=None):
+        async def run_node(state, node):
+            context = runtime_context if runtime_context is not None else {}
+            context.update(state.get("context") or {})
+            restore = context.get("_restore_tool_runtime")
+            if restore:
+                restore(context.get("repository_runtime") or {})
+            result = await node({**state, "context": context, "tools": tools or {}})
+            result["context"] = snapshot_context(result.get("context") or context)
+            return result
+
         async def model_decision_node(state: ConversationState) -> dict[str, Any]:
-            return await self._graph_model_decision(state, tool_model)
+            async def decide(current):
+                return await self._graph_model_decision(current, tool_model)
+            return await run_node(state, decide)
+
+        async def tool_action_node(state):
+            return await run_node(state, self._graph_tool_action)
+
+        async def max_steps_node(state):
+            return await run_node(state, self._graph_max_steps_stop)
 
         graph = StateGraph(ConversationState)
         graph.add_node("model_decision", model_decision_node)
-        graph.add_node("tool_action", self._graph_tool_action)
-        graph.add_node("max_steps_stop", self._graph_max_steps_stop)
+        graph.add_node("tool_action", tool_action_node)
+        graph.add_node("max_steps_stop", max_steps_node)
         graph.add_edge(START, "model_decision")
         graph.add_conditional_edges(
             "model_decision",
@@ -433,12 +487,14 @@ class ChatAgent(BaseAgent):
             {"tools": "tool_action", "model": "model_decision", "limit": "max_steps_stop"},
         )
         graph.add_edge("max_steps_stop", END)
-        return graph.compile(name="chat_agent_tool_calling_graph")
+        return graph.compile(name="chat_agent_tool_calling_graph", checkpointer=checkpointer)
 
-    async def _stream_agent_graph(self, graph: Any, state: ConversationState) -> AsyncIterator[dict[str, Any]]:
-        current_state: ConversationState = dict(state)
-        config = {"recursion_limit": self.max_steps * 8 + 20}
-        async for graph_event in graph.astream(current_state, config=config, stream_mode="debug"):
+    async def _stream_agent_graph(self, graph: Any, state: ConversationState, *, config=None, resume=False) -> AsyncIterator[dict[str, Any]]:
+        current_state = {key: value for key, value in state.items() if key != "tools"}
+        current_state["context"] = snapshot_context(state.get("context") or {})
+        config = config or {"recursion_limit": self.max_steps * 8 + 20}
+        durability = {"durability": "sync"} if graph.checkpointer else {}
+        async for graph_event in graph.astream(None if resume else current_state, config=config, stream_mode="debug", **durability):
             if not isinstance(graph_event, dict):
                 continue
             payload = graph_event.get("payload") if isinstance(graph_event.get("payload"), dict) else {}
@@ -478,7 +534,8 @@ class ChatAgent(BaseAgent):
         )
         response_text = self._message_content(response).strip()
         raw_tool_calls = getattr(response, "tool_calls", None) or []
-        tool_calls = [dict(call) for call in raw_tool_calls if isinstance(call, dict)]
+        tool_calls = [{**call, "id": call.get("id") or f"call_{uuid.uuid4().hex}"}
+                      for call in raw_tool_calls if isinstance(call, dict)]
         stream_events: list[dict[str, Any]] = []
         if response_text and tool_calls:
             self._append_agent_event(next_state, "thought", {"content": response_text})
@@ -531,6 +588,11 @@ class ChatAgent(BaseAgent):
                 )
                 return self._graph_state_update(next_state, stream_events)
             next_state["pending_tool_calls"] = tool_calls
+        if next_state.get("pending_tool_calls"):
+            next_state["tool_messages"] = [*(next_state.get("tool_messages") or []), {
+                "role": "assistant", "content": response_text,
+                "tool_calls": next_state["pending_tool_calls"],
+            }]
         return self._graph_state_update(next_state, stream_events)
 
     async def _graph_tool_action(self, state: ConversationState) -> dict[str, Any]:
@@ -538,9 +600,16 @@ class ChatAgent(BaseAgent):
         pending = list(next_state.get("pending_tool_calls") or [])
         if not pending:
             return self._graph_state_update(next_state, [])
+        # Older checkpoints have no native history. Pair their remaining calls;
+        # previous observations remain available in the text context.
+        if not next_state.get("tool_messages"):
+            next_state["tool_messages"] = [{"role": "assistant", "content": "", "tool_calls": pending}]
         tool_call = pending[0]
         next_state["pending_tool_calls"] = pending[1:]
         public_action, action_input, observation, _tool_message, _tool_use_event, tool_result_event = await self._execute_tool_call(tool_call, next_state)
+        next_state["tool_messages"] = [*next_state["tool_messages"], {
+            "role": "tool", "tool_call_id": _tool_message.tool_call_id, "content": observation,
+        }]
         stream_events = [
             self._event("tool_result", tool_result_event),
             self._event("action", {"tool_name": public_action, "arguments": action_input}),
@@ -571,6 +640,7 @@ class ChatAgent(BaseAgent):
     def _graph_state_update(self, state: ConversationState, stream_events: list[dict[str, Any]]) -> dict[str, Any]:
         keys = [
             "observations",
+            "tool_messages",
             "agent_events",
             "tool_calls",
             "citations",
@@ -814,6 +884,7 @@ class ChatAgent(BaseAgent):
                 tool_name=public_action,
                 arguments=action_input,
                 observation=observation,
+                run_id=context.get("_run_id"),
             )
         summary = self._summarize_observation(observation)
         if output_ref is not None:
@@ -836,7 +907,7 @@ class ChatAgent(BaseAgent):
         )
         state["observations"] = [
             *(state.get("observations") or []),
-            {"tool_name": public_action, "arguments": action_input, "observation": summary},
+            {"tool_name": public_action, "tool_use_id": tool_use_id, "arguments": action_input, "observation": summary},
         ]
         state["tool_calls"] = [*(state.get("tool_calls") or []), *observation.get("tool_calls", [])]
         state["citations"] = [*(state.get("citations") or []), *observation.get("citations", [])]
@@ -868,7 +939,17 @@ class ChatAgent(BaseAgent):
         retryable = False
         for attempt in range(1, max_attempts + 1):
             try:
+                context = state.get("context") or {}
+                context["_tool_use_id"] = tool_use_id
+                store = context.get("_tool_result_store")
+                cached = store.load(tool_use_id, public_action, action_input, context) if store else None
+                if cached is not None:
+                    return cached
                 observation = await tool.ainvoke(action_input)
+                if isinstance(observation, dict):
+                    observation.setdefault("attempts", attempt)
+                if store:
+                    store.save(tool_use_id, public_action, action_input, observation, context)
                 if isinstance(observation, dict):
                     observation.setdefault("attempts", attempt)
                     return observation
@@ -880,6 +961,8 @@ class ChatAgent(BaseAgent):
                     "attempts": attempt,
                 }
             except Exception as exc:
+                if store:
+                    store.db.rollback()
                 last_error = exc
                 last_error_kind = self._classify_tool_error(exc)
                 retryable = self._is_retriable_tool_error(last_error_kind, public_action)
@@ -966,6 +1049,7 @@ class ChatAgent(BaseAgent):
             "skills.load只给协调说明，专用Agent执行时自动加载自己的专业规范。"
             "Skill建议工具不是权限名单，加载不能替代明确目标或人工确认。"
             "绝不要编造工具结果。"
+            + RULE_FALLBACK_GUIDANCE +
             "工程结论必须说明 WHY，并区分证据、推断和不确定项；证据不足时直接说缺什么，不要硬猜。"
             "当输出审查结论时，不要用 looks good、没什么问题这类空话代替检查；必须给出风险、级别和下一步。"
             "当回答交接、总结或工作流结论时，尽量保留 What、Why、Tradeoff、Open Questions、Next Action。"
@@ -1018,7 +1102,10 @@ class ChatAgent(BaseAgent):
             user_prompt = await self._budgeted_user_prompt(state, system_prompt, limit)
             estimated = self._record_prompt_diagnostics(state, phase=phase, system_prompt=system_prompt, user_prompt=user_prompt)
             try:
-                response = await model.ainvoke([SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)])
+                response = await model.ainvoke([
+                    SystemMessage(content=system_prompt), HumanMessage(content=user_prompt),
+                    *(state.get("_prompt_tool_messages") or []),
+                ])
                 return response, estimated
             except Exception as exc:
                 if not is_context_overflow_error(exc):
@@ -1039,7 +1126,7 @@ class ChatAgent(BaseAgent):
         base = estimate_tokens(system_prompt) + self._tool_schema_estimated_tokens(state) + 16
         full_context = self._project_blocks(blocks) if blocks is not None else self._server_context(context)
         prompt = self._tool_calling_user_prompt(state, server_context=full_context, history=history, tool_budget=None)
-        if base + estimate_tokens(prompt) <= limit:
+        if base + estimate_tokens(prompt) + state.get("_prompt_tool_tokens", 0) <= limit:
             return prompt
 
         essential = self._tool_calling_user_prompt(state, server_context="", history=[], tool_budget=0)
@@ -1070,7 +1157,7 @@ class ChatAgent(BaseAgent):
                 clip_to_token_budget(full_context, quotas[0] + quotas[1] + quotas[3]) if pool else ""
             )
             prompt = self._tool_calling_user_prompt(state, server_context=projected, history=history, tool_budget=quotas[2])
-            if base + estimate_tokens(prompt) <= limit:
+            if base + estimate_tokens(prompt) + state.get("_prompt_tool_tokens", 0) <= limit:
                 state["runtime_context_stats"]["effective_input_budget"] = limit
                 state["runtime_context_stats"]["section_budget_tokens"] = quotas
                 return prompt
@@ -1080,7 +1167,7 @@ class ChatAgent(BaseAgent):
         self, state: ConversationState, *, server_context: str | None = None,
         history: list[dict[str, str]] | None = None, tool_budget: int | None = None,
     ) -> str:
-        prompt_observations, prompt_events, runtime_stats = self._runtime_tool_context(state, budget=tool_budget, full=tool_budget is None)
+        prompt_observations, prompt_events, runtime_stats = self._model_tool_context(state, budget=tool_budget)
         context = state.get("context") or {}
         if server_context is None:
             server_context = self._server_context(context)
@@ -1095,7 +1182,11 @@ class ChatAgent(BaseAgent):
             "recent_history_tokens": history_tokens,
             "assembled_context_tokens": estimate_tokens(server_context) + history_tokens + estimate_tokens(message),
         }
-        return (
+        reuse_guidance = (
+            "同一轮已取得目标详情时，沿用真实ID和已有结果继续分析。加载Skill只补充处理规范，不会使已有材料失效，"
+            "不要因此重新查询。repo.get_*返回reused=true时表示本轮结果复用；仅确实需要刷新当前数据时传refresh=true。\n\n"
+        )
+        return reuse_guidance + (
             "上下文使用规则：如果服务端提供的最近消息已经包含回答所需的完整原文，直接基于这些消息回答，"
             "不要为了展示工具调用而重复读取记忆。只有目标消息不在最近窗口、内容被截断或压缩、用户明确要求"
             "核实原话，或者问题跨越会话时，才调用一个最匹配的 MCP 记忆工具。当前会话原始消息使用 "
@@ -1469,6 +1560,7 @@ class ChatAgent(BaseAgent):
                 "请使用用户的语言回答，并且只能基于观察结果、tool_result 记录和上下文。"
                 "关键判断要说明 WHY；把证据、推断、不确定项和下一步区分开。"
                 "如果是审查或合并建议，不能用 looks good、没什么问题一笔带过，必须保留风险和阻塞项。"
+                + RULE_FALLBACK_GUIDANCE +
                 "对于负责人、已分配人员、责任人或任务分配问题，只能从明确的 RepoPilot team_members "
                 "或工具返回的现有 GitHub assignees 中推荐人员。仓库文档、Issue 文本、代码、示例、"
                 "角色设定、模型名和团队比喻都不能当成人。如果没有配置团队成员，也没有观察到现有 assignee，"
@@ -1499,6 +1591,8 @@ class ChatAgent(BaseAgent):
                 if nested.get("route") == "tool_error":
                     continue
                 value = nested.get("answer_preview") or nested.get("answer") or nested.get("content")
+                if nested.get("degraded"):
+                    value = f"{nested.get('analysis_notice') or '本次仅完成规则检查，深入分析尚未完成。'}\n{value or ''}"
             if isinstance(value, (dict, list)):
                 value = json.dumps(value, ensure_ascii=False)
             text = " ".join(str(value or "").split())
@@ -1584,6 +1678,96 @@ class ChatAgent(BaseAgent):
             if event.get("type") in {"tool_use", "tool_result", "tool_retry", "agent_step", "agent_loop_stop"}
         ]
 
+    @staticmethod
+    def _native_message_tokens(messages: list[BaseMessage]) -> int:
+        return sum(8 + estimate_tokens(json.dumps({
+            "role": message.type, "content": message.content,
+            "tool_calls": getattr(message, "tool_calls", None),
+            "tool_call_id": getattr(message, "tool_call_id", None),
+        }, ensure_ascii=False, default=str)) for message in messages)
+
+    def _native_tool_groups(self, state: ConversationState) -> list[list[BaseMessage]]:
+        groups: list[list[BaseMessage]] = []
+        pending: set[str] = set()
+        for entry in state.get("tool_messages") or []:
+            if entry["role"] == "assistant":
+                if pending:
+                    raise ValueError("Missing tool results before the next assistant message")
+                calls = entry["tool_calls"]
+                pending = {call["id"] for call in calls}
+                if len(pending) != len(calls):
+                    raise ValueError("Duplicate tool call IDs in one batch")
+                groups.append([AIMessage(content=entry["content"], tool_calls=calls)])
+            else:
+                call_id = entry["tool_call_id"]
+                if call_id not in pending:
+                    raise ValueError("Tool result has no matching pending call")
+                pending.remove(call_id)
+                groups[-1].append(ToolMessage(
+                    content=json.dumps(entry["content"], ensure_ascii=False), tool_call_id=call_id,
+                ))
+        if pending:
+            raise ValueError("Cannot invoke the model before all tool results are available")
+        return groups
+
+    def _model_tool_context(
+        self, state: ConversationState, *, budget: int | None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        groups = self._native_tool_groups(state)
+        covered = {message.tool_call_id for group in groups for message in group[1:]}
+        # Legacy and shortcut observations have no native counterpart. Keep them
+        # in text; never repeat the native result body in the HumanMessage.
+        legacy = {**state, "observations": [item for item in state.get("observations") or []
+                                           if item.get("tool_use_id") not in covered]}
+        legacy_budget = budget
+        if groups and budget is not None:
+            legacy_budget = min(250, budget // 8)
+            if legacy["observations"]:
+                legacy_budget = budget // 4
+        observations, events, stats = self._runtime_tool_context(
+            legacy, budget=legacy_budget, full=budget is None,
+        )
+        selected = groups
+        if groups and budget is not None:
+            remaining = max(0, budget - estimate_tokens(json.dumps([observations, events], ensure_ascii=False, default=str)))
+            selected = []
+            for group in reversed(groups):
+                assistant = AIMessage(content=clip_to_token_budget(str(group[0].content), 128),
+                                      tool_calls=group[0].tool_calls)
+                bodies = [json.loads(message.content) for message in group[1:]]
+                # Retain references, error/degradation/cache metadata and page
+                # offsets before allocating the remaining room to body previews.
+                minimal = [self._bounded_observation(body, 0) for body in bodies]
+                def messages_for(contents):
+                    return [assistant, *(ToolMessage(content=json.dumps(body, ensure_ascii=False),
+                                                     tool_call_id=message.tool_call_id)
+                                         for body, message in zip(contents, group[1:]))]
+                overhead = self._native_message_tokens(messages_for(minimal))
+                if overhead > remaining:
+                    continue
+                preview_budget = max(0, (remaining - overhead) // (len(bodies) + 1))
+                candidate = messages_for([self._bounded_observation(body, preview_budget) for body in bodies])
+                if self._native_message_tokens(candidate) > remaining:
+                    candidate = messages_for(minimal)
+                selected.append(candidate)
+                remaining -= self._native_message_tokens(candidate)
+            selected.reverse()
+        messages = [message for group in selected for message in group]
+        state["_prompt_tool_messages"] = messages
+        state["_prompt_tool_tokens"] = self._native_message_tokens(messages)
+        shown = sum(len(group) - 1 for group in selected)
+        stats.update(
+            source_observations=len(state.get("observations") or []),
+            prompt_observations=len(observations) + shown,
+            omitted_observations=max(0, len(state.get("observations") or []) - len(observations) - shown),
+            native_tool_message_tokens=state["_prompt_tool_tokens"],
+            omitted_tool_batches=len(groups) - len(selected),
+        )
+        if len(selected) < len(groups):
+            observations = [{"omitted_tool_batches": len(groups) - len(selected),
+                             "recovery": "repopilot_read_tool_output"}, *observations]
+        return observations, events, stats
+
     def _runtime_tool_context(
         self, state: ConversationState, *, budget: int | None = None, full: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
@@ -1607,7 +1791,7 @@ class ChatAgent(BaseAgent):
             if not isinstance(observation, dict):
                 observation = {"answer_preview": str(observation)}
             compact = {"tool_name": item.get("tool_name") or "tool", "observation": {}}
-            for key in ("full_output", "page", "tool_output_page", "status"):
+            for key in ("full_output", "page", "tool_output_page", "status", "analysis_source", "degraded", "analysis_notice", "analysis_diagnostics", "reused", "canonical_target"):
                 if key in observation:
                     compact["observation"][key] = observation[key]
             remaining = previews_budget - estimate_tokens(json.dumps(recent + [compact], ensure_ascii=False, default=str)) - 24
@@ -1668,7 +1852,8 @@ class ChatAgent(BaseAgent):
         system_tokens = estimate_tokens(system_prompt)
         user_tokens = estimate_tokens(user_prompt)
         tool_schema_tokens = self._tool_schema_estimated_tokens(state)
-        total = system_tokens + user_tokens + tool_schema_tokens
+        native_tokens = state.get("_prompt_tool_tokens", 0)
+        total = system_tokens + user_tokens + tool_schema_tokens + native_tokens
         pressure = calculate_context_pressure(total)
         diagnostic = {
             "phase": phase,
@@ -1677,6 +1862,7 @@ class ChatAgent(BaseAgent):
             "system_tokens": system_tokens,
             "user_context_tokens": user_tokens,
             "tool_schema_tokens": tool_schema_tokens,
+            "native_tool_message_tokens": native_tokens,
             "pressure": pressure.as_dict(),
         }
         state["prompt_diagnostics"] = [*(state.get("prompt_diagnostics") or []), diagnostic]
@@ -1900,6 +2086,10 @@ class ChatAgent(BaseAgent):
 
     def _summarize_observation(self, observation: dict[str, Any]) -> dict[str, Any]:
         answer = str(observation.get("answer") or "")
+        analysis = observation.get("analysis")
+        analysis_metadata = {
+            key: analysis[key] for key in ("analysis_source", "degraded", "analysis_notice", "analysis_diagnostics") if key in analysis
+        } if isinstance(analysis, dict) else {}
         budget = default_context_budget()
         limit = budget.tool_observation_tokens if str(observation.get("route") or "").startswith("workspace_") else max(300, budget.tool_observation_tokens // 3)
         preview = self._bounded_observation(
@@ -1908,6 +2098,8 @@ class ChatAgent(BaseAgent):
         )
         return {
             **preview,
+            **analysis_metadata,
+            **{key: observation[key] for key in ("reused", "canonical_target", "error_kind", "retryable") if key in observation},
             "route": observation.get("route"),
             "compression": {
                 "mode": "tool_observation_budget",

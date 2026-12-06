@@ -25,7 +25,7 @@ class CIDebugAgent(BaseAgent):
                 return self.with_skill_runtime(CIDebugOutput.model_validate(self._merge_with_fallback(llm_output, fallback)).model_dump(), context)
             except Exception:
                 pass
-        return self.with_skill_runtime(fallback, context)
+        return self.with_rule_fallback(fallback, context)
 
     def _fallback_debug(self, input_data: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         logs = (input_data.get("logs_text") or "").lower()

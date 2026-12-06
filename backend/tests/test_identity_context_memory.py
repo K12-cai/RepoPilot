@@ -418,18 +418,18 @@ async def test_workflow_pr_review_sends_task_data_without_chat_callbacks(engine,
 
     from app.db.models import PullRequest, WorkflowRun
     from app.schemas.workflow import WorkflowClaim, WorkflowSpec, WorkflowTask
-    from app.services.llm.client import LLMClient
+    from app.services.llm.client import JSONCallResult, LLMClient
 
     requests = []
 
     async def capture_json(_client, _prompt, payload):
         requests.append(json.loads(json.dumps(payload, ensure_ascii=False)))
-        return {}
+        return JSONCallResult(output={"summary": "Documentation update", "confidence": 0.8})
 
     async def compact_history(_budget):
         pytest.fail("A workflow worker must not invoke chat history compaction")
 
-    monkeypatch.setattr(LLMClient, "chat_json", capture_json)
+    monkeypatch.setattr(LLMClient, "chat_json_result", capture_json)
     with Session(engine) as db:
         repo = Repository(owner="example", name="review", full_name="example/review")
         db.add(repo)

@@ -136,6 +136,7 @@ type ChatPlanResponse = {
 type ChatStreamFinal = ChatResponse & {
   run_id: string;
   message_id: string;
+  resumable?: boolean;
 };
 
 type ChatStreamDelta = {
@@ -268,6 +269,8 @@ type IssueAnalysisTraceItem = {
 };
 
 type ChatHistoryMessage = {
+  run_id?: string | null;
+  resumable?: boolean;
   id: string;
   role: "user" | "assistant";
   content: string;
@@ -315,6 +318,8 @@ type ConversationDeleteResult = {
 
 type ChatMessage = {
   id: string;
+  runId?: string;
+  resumable?: boolean;
   messageId?: string;
   role: "user" | "assistant";
   content: string;
@@ -1482,6 +1487,8 @@ export default function DashboardPage() {
         .map((item) => ({
           id: item.id,
           messageId: item.id,
+          runId: item.run_id ?? undefined,
+          resumable: item.resumable,
           role: item.role,
           content: item.content,
           route: item.route ?? undefined,
@@ -1994,22 +2001,26 @@ export default function DashboardPage() {
     return activeConversation;
   }
 
-  async function askAgent(text = message) {
+  async function askAgent(text = message, resumeMessage?: ChatMessage) {
     const trimmedText = text.trim();
-    if (!selectedRepo || !trimmedText) return;
-    const activeConversation = await ensureActiveConversation(trimmedText);
+    if (!selectedRepo || (!trimmedText && !resumeMessage)) return;
+    const activeConversation = resumeMessage ? selectedConversation : await ensureActiveConversation(trimmedText);
     if (!activeConversation) return;
 
     const userMessage: ChatMessage = { id: crypto.randomUUID(), role: "user", content: trimmedText };
-    const assistantId = crypto.randomUUID();
+    const assistantId = resumeMessage?.id ?? crypto.randomUUID();
     const chatHistory = recentChatHistory();
-    setMessages((items) => [...items, userMessage]);
-    setMessage("");
+    if (!resumeMessage) {
+      setMessages((items) => [...items, userMessage]);
+      setMessage("");
+    }
     setLoading(true);
     const abortController = new AbortController();
     streamAbortRef.current = abortController;
     try {
-      setMessages((items) => [
+      setMessages((items) => resumeMessage ? items.map((item) => item.id === assistantId
+        ? { ...item, content: "", traceItems: [], responsePending: true, traceCollapsed: false }
+        : item) : [
         ...items,
         {
           id: assistantId,
@@ -2019,12 +2030,19 @@ export default function DashboardPage() {
           responsePending: true
         }
       ]);
-      await apiPostStream("/api/chat/stream", {
+      await apiPostStream(resumeMessage ? `/api/chat/runs/${resumeMessage.runId}/resume/stream` : "/api/chat/stream", resumeMessage ? {} : {
         repo_id: selectedRepo.id,
         conversation_id: activeConversation.id,
         message: trimmedText,
         context: chatRequestContext(chatHistory)
       }, (event, rawData) => {
+        if (event === "run_started") {
+          const data = rawData as { run_id: string; message_id: string };
+          setMessages((items) => items.map((item) => item.id === assistantId
+            ? { ...item, runId: data.run_id, messageId: data.message_id, resumable: true }
+            : item));
+          return;
+        }
         if (event === "thought") {
           const data = rawData as { content?: string };
           if (data.content?.trim()) {
@@ -2072,6 +2090,8 @@ export default function DashboardPage() {
                     modelUsage: data.model_usage,
                     contextDiagnostics: data.context_diagnostics,
                     messageId: data.message_id,
+                    runId: data.run_id,
+                    resumable: data.resumable ?? false,
                     contextCollapsed: true,
                     traceCollapsed: true,
                     responsePending: false
@@ -2772,6 +2792,16 @@ export default function DashboardPage() {
                               </span>
                             )}
                           </div>
+                        )}
+                        {item.role === "assistant" && item.resumable && item.runId && !item.responsePending && (
+                          <button
+                            type="button"
+                            className="mt-2 rounded-md border border-teal-600 px-3 py-1 text-teal-700 disabled:opacity-50"
+                            disabled={loading}
+                            onClick={() => void askAgent("", item)}
+                          >
+                            继续执行
+                          </button>
                         )}
                         {item.role === "assistant" && item.compressionStats && Object.keys(item.compressionStats).length > 0 && (
                           <ContextDiagnostics
